@@ -51,7 +51,7 @@ on:
         default: false
         type: boolean
       submit_build:
-        description: Build nothing; put this build (its number) back into the review Apple turned down
+        description: Build nothing; send this uploaded build (its number) to App Review
         required: false
         default: ""
       submit_version:
@@ -79,9 +79,10 @@ env:
   EAS_CLI: eas-cli@25.2.0
 
 jobs:
-  # A build already on App Store Connect, back into the submission Apple turned down (app-review.mjs).
+  # A build already on App Store Connect, to App Review: into the submission Apple turned down when
+  # there is one, else a submission of its own (app-review.mjs).
   resubmit:
-    name: Back to App Review
+    name: Send to App Review
     if: inputs.submit_build != ''
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -96,6 +97,8 @@ jobs:
           VERSION: ${{ inputs.submit_version }}
           BUILD: ${{ inputs.submit_build }}
           SEND: ${{ inputs.submit_send }}
+          # Optional: words for the reviewer, added to the notes once. Set for one run, then removed.
+          NOTES: ${{ secrets.APP_REVIEW_NOTES }}
         run: node app-review.mjs
 
   prepare:

@@ -1,13 +1,13 @@
-// Puts a build already on App Store Connect back into the review Apple turned down, in the same
-// submission (its messages and the reply stay together), with no new build. `fastlane deliver` can't:
-// it starts a new submission. Used by mobile.yml's `submit_build`.
+// Sends a build already on App Store Connect to App Review, with no new build: back into the
+// submission Apple turned down when there is one (its messages and the reply stay together), else in a
+// submission of its own (an empty draft, or a new one). Used by mobile.yml's `submit_build`.
 //
-// It only looks unless SEND=true. It stops, having sent nothing, unless the version is there, the
-// build is processed, and exactly one turned-down submission holds that version. This repo's logs are
-// public: only states and build numbers are printed.
+// It only looks unless SEND=true. It stops, having sent nothing, unless the version is there and the
+// build is processed. This repo's logs are public: only states and build numbers are printed.
 //
 //   ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_P8   the App Store Connect API key
 //   BUNDLE_ID, VERSION, BUILD, SEND
+//   NOTES                                   added to the reviewer's notes, once (never printed)
 
 import { sign } from "node:crypto";
 
@@ -53,36 +53,63 @@ const submissions = (
   await api("GET", `reviewSubmissions?${q({ "filter[app]": app.id, "filter[platform]": "IOS", "filter[state]": "READY_FOR_REVIEW,WAITING_FOR_REVIEW,IN_REVIEW,UNRESOLVED_ISSUES" })}`)
 ).data;
 const holding = [];
+let draft = null;
 for (const s of submissions) {
   const { data: items } = await api("GET", `reviewSubmissions/${s.id}/items?${q({ include: "appStoreVersion" })}`);
   const mine = items.find((i) => i.relationships?.appStoreVersion?.data?.id === version.id);
   console.log(`submission ${s.attributes.state}: ${items.length} item(s)${mine ? `, this version among them (${mine.attributes.state})` : ""}`);
-  if (mine) holding.push({ submission: s, item: mine, items });
+  if (mine) holding.push({ submission: s, item: mine });
+  else if (!items.length && s.attributes.state === "READY_FOR_REVIEW") draft ??= s;
 }
 
-const review = (await api("GET", `appStoreVersions/${version.id}/appStoreReviewDetail`).catch(() => null))?.data?.attributes;
+const detail = (await api("GET", `appStoreVersions/${version.id}/appStoreReviewDetail`).catch(() => null))?.data;
+const review = detail?.attributes;
+const kept = (review?.notes ?? "").trim();
+const extra = (process.env.NOTES ?? "").trim();
+const notes = extra && !kept.includes(extra) ? `${kept}${kept ? "\n\n" : ""}${extra}` : kept;
+console.log(`review notes: ${kept.length} characters, ${notes.length} once added to`);
 console.log(`review notes mention the agree screen: ${/agree and continue/i.test(review?.notes ?? "") ? "yes" : "no"}; demo account given: ${review?.demoAccountName ? "yes" : "no"}`);
 
 if (holding.some((h) => /WAITING_FOR_REVIEW|IN_REVIEW/.test(h.submission.attributes.state))) {
   console.log("Already with App Review: nothing to send.");
   process.exit(0);
 }
-const down = holding.filter((h) => h.submission.attributes.state === "UNRESOLVED_ISSUES");
+const open = holding[0];
 const problems = [
   ...(build?.attributes.processingState === "VALID" ? [] : [`build ${BUILD} isn't processed`]),
-  ...(down.length === 1 ? [] : [`${down.length} turned-down submissions hold this version`]),
+  ...(holding.length > 1 ? [`${holding.length} submissions hold this version`] : []),
+  ...(notes.length > 4000 ? ["the notes are over Apple's 4000 characters"] : []),
+  ...(notes !== kept && !detail ? ["there are no review details to add the notes to"] : []),
 ];
-console.log(problems.length ? `Can't be sent: ${problems.join("; ")}` : "Ready to send.");
+console.log(problems.length ? `Can't be sent: ${problems.join("; ")}` : `Ready to send (${open ? `the submission it's in, ${open.submission.attributes.state}` : draft ? "an empty draft" : "a new submission"}).`);
 if (!SEND) process.exit(0);
 if (problems.length) process.exit(1);
 
-const { submission, item } = down[0];
 if (attached !== BUILD) {
   await api("PATCH", `appStoreVersions/${version.id}/relationships/build`, { type: "builds", id: build.id });
   console.log(`build ${BUILD} put on ${VERSION}`);
 }
-if (item.attributes.state !== "READY_FOR_REVIEW") {
-  await api("PATCH", `reviewSubmissionItems/${item.id}`, { type: "reviewSubmissionItems", id: item.id, attributes: { resolved: true } });
+if (notes !== kept) {
+  await api("PATCH", `appStoreReviewDetails/${detail.id}`, { type: "appStoreReviewDetails", id: detail.id, attributes: { notes } });
+  console.log("review notes added to");
+}
+let submission = open?.submission ?? draft;
+if (!submission) {
+  submission = (
+    await api("POST", "reviewSubmissions", { type: "reviewSubmissions", attributes: { platform: "IOS" }, relationships: { app: { data: { type: "apps", id: app.id } } } })
+  ).data;
+}
+if (!open) {
+  await api("POST", "reviewSubmissionItems", {
+    type: "reviewSubmissionItems",
+    relationships: {
+      reviewSubmission: { data: { type: "reviewSubmissions", id: submission.id } },
+      appStoreVersion: { data: { type: "appStoreVersions", id: version.id } },
+    },
+  });
+  console.log(`version ${VERSION} added to the submission`);
+} else if (submission.attributes.state === "UNRESOLVED_ISSUES" && open.item.attributes.state !== "READY_FOR_REVIEW") {
+  await api("PATCH", `reviewSubmissionItems/${open.item.id}`, { type: "reviewSubmissionItems", id: open.item.id, attributes: { resolved: true } });
 }
 await api("PATCH", `reviewSubmissions/${submission.id}`, { type: "reviewSubmissions", id: submission.id, attributes: { submitted: true } });
 
