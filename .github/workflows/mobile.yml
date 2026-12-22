@@ -50,11 +50,24 @@ on:
         required: false
         default: false
         type: boolean
+      submit_build:
+        description: Build nothing; send this uploaded build (its number) to App Review
+        required: false
+        default: ""
+      submit_version:
+        description: With submit_build, the App Store version it goes on
+        required: false
+        default: "1.0.0"
+      submit_send:
+        description: With submit_build, really send it (off, it only looks and says what it would do)
+        required: false
+        default: false
+        type: boolean
 
 # One build at a time (apart from the desktop's); if several pile up, only the newest waits, so the
 # latest commit always ships.
 concurrency:
-  group: hadi-mobile-release
+  group: ${{ inputs.submit_build && 'hadi-app-review' || 'hadi-mobile-release' }}
   cancel-in-progress: false
 
 permissions:
@@ -66,8 +79,31 @@ env:
   EAS_CLI: eas-cli@25.2.0
 
 jobs:
+  # A build already on App Store Connect, to App Review: into the submission Apple turned down when
+  # there is one, else a submission of its own (app-review.mjs).
+  resubmit:
+    name: Send to App Review
+    if: inputs.submit_build != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Submit build
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          BUNDLE_ID: com.hadi.mobile
+          VERSION: ${{ inputs.submit_version }}
+          BUILD: ${{ inputs.submit_build }}
+          SEND: ${{ inputs.submit_send }}
+          # Optional: words for the reviewer, added to the notes once. Set for one run, then removed.
+          NOTES: ${{ secrets.APP_REVIEW_NOTES }}
+        run: node app-review.mjs
+
   prepare:
     name: Pick the commit
+    if: inputs.submit_build == '' || inputs.submit_build == null
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
